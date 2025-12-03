@@ -3,17 +3,40 @@ import json
 import random
 import os
 
-# Read the CSV files
-input_df = pd.read_csv('train/input_2023_w01.csv')
-output_df = pd.read_csv('train/output_2023_w01.csv')
+# Read the CSV files - load multiple weeks to get more red zone plays
+print("Loading data from multiple weeks...")
+input_dfs = []
+output_dfs = []
+for week in range(1, 4):  # Load weeks 1-3
+    week_str = f"w{week:02d}"
+    print(f"  Loading week {week}...")
+    input_dfs.append(pd.read_csv(f'train/input_2023_{week_str}.csv'))
+    output_dfs.append(pd.read_csv(f'train/output_2023_{week_str}.csv'))
+
+input_df = pd.concat(input_dfs, ignore_index=True)
+output_df = pd.concat(output_dfs, ignore_index=True)
 supplementary_df = pd.read_csv('supplementary_data.csv')
+print(f"Loaded {len(input_df)} input rows from 3 weeks")
 
-# Get unique game_id + play_id combinations
-available_plays = input_df[['game_id', 'play_id']].drop_duplicates().sort_values(['game_id', 'play_id'])
+# Get unique game_id + play_id combinations with play metadata
+available_plays = input_df[['game_id', 'play_id', 'absolute_yardline_number', 'play_direction']].drop_duplicates()
 
-# Randomly sample 50 plays (or all if less than 50 available)
-num_plays = min(50, len(available_plays))
-selected_plays = available_plays.sample(n=num_plays, random_state=42).reset_index(drop=True)
+# Filter for red zone plays only
+# Red zone = within 20 yards of opponent's goal line
+# If play_direction is "right", red zone is absolute_yardline >= 100
+# If play_direction is "left", red zone is absolute_yardline <= 20
+red_zone_plays = available_plays[
+    ((available_plays['play_direction'] == 'right') & (available_plays['absolute_yardline_number'] >= 100)) |
+    ((available_plays['play_direction'] == 'left') & (available_plays['absolute_yardline_number'] <= 20))
+].sort_values(['game_id', 'play_id'])
+
+print(f"Found {len(red_zone_plays)} red zone plays in the dataset")
+
+# Randomly sample ~100 red zone plays (or all if less than 100 available)
+num_plays = min(100, len(red_zone_plays))
+selected_plays = red_zone_plays.sample(n=num_plays, random_state=42).reset_index(drop=True)
+
+print(f"Extracting {num_plays} red zone plays...")
 
 # Create plays directory if it doesn't exist
 os.makedirs('plays', exist_ok=True)

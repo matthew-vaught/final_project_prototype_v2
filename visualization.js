@@ -11,6 +11,11 @@ let showNames = true;
 let showBallTrajectory = true;
 let showOutputPlayers = true;
 
+// Histogram data
+let allPlaysData = null;
+let histogramData = null;
+let currentCoverageType = null;
+
 // NFL Team Colors
 const teamColors = {
     'ARI': '#97233F', // Cardinals - Red
@@ -46,6 +51,84 @@ const teamColors = {
     'TEN': '#0C2340', // Titans - Navy
     'WAS': '#5A1414' // Commanders - Burgundy
 };
+
+// Load and process supplementary data for histograms
+async function loadAndProcessHistogramData() {
+    try {
+        // Load supplementary data CSV
+        const suppData = await d3.csv('supplementary_data.csv');
+        allPlaysData = suppData;
+
+        // Determine if a play is in the red zone
+        // Red zone = within 20 yards of opponent's goal line
+        // In NFL notation: yardline_side is the team whose goal line the ball is near
+        // Red zone = yardline_side matches defensive_team AND yardline_number <= 20
+        const isRedZone = (play) => {
+            const yardlineNumber = parseFloat(play.yardline_number);
+            const yardlineSide = play.yardline_side;
+            const defensiveTeam = play.defensive_team;
+
+            if (isNaN(yardlineNumber) || !yardlineSide || !defensiveTeam) return false;
+
+            // Offense is in red zone when they're on the defensive team's side within 20 yards
+            return yardlineSide === defensiveTeam && yardlineNumber <= 20;
+        };
+
+        // Group data by coverage type
+        const coverageGroups = d3.group(suppData, d => d.team_coverage_type);
+
+        // Calculate statistics for each coverage type
+        histogramData = [];
+        coverageGroups.forEach((plays, coverageType) => {
+            if (!coverageType || coverageType === '' || coverageType === 'null' || coverageType === 'NA') return;
+
+            const redZonePlays = plays.filter(isRedZone);
+            const allPlaysCount = plays.length;
+            const redZonePlaysCount = redZonePlays.length;
+
+            // Calculate EPA averages (filter out null/NaN values)
+            const allPlaysEPA = plays
+                .map(p => parseFloat(p.expected_points_added))
+                .filter(epa => !isNaN(epa));
+            const redZoneEPA = redZonePlays
+                .map(p => parseFloat(p.expected_points_added))
+                .filter(epa => !isNaN(epa));
+
+            const avgEPAAll = allPlaysEPA.length > 0 ? d3.mean(allPlaysEPA) : 0;
+            const avgEPARZ = redZoneEPA.length > 0 ? d3.mean(redZoneEPA) : 0;
+
+            // Calculate proportions (as percentages)
+            const totalPlays = suppData.length;
+            const totalRedZonePlays = suppData.filter(isRedZone).length;
+
+            histogramData.push({
+                coverage: coverageType,
+                proportionAll: (allPlaysCount / totalPlays) * 100,
+                proportionRedZone: (redZonePlaysCount / totalRedZonePlays) * 100,
+                epaAll: avgEPAAll,
+                epaRedZone: avgEPARZ
+            });
+        });
+
+        // Sort by proportion (all plays) descending, but prioritize COVER_2_MAN to be on the left
+        histogramData.sort((a, b) => {
+            // Put COVER_2_MAN first
+            if (a.coverage === 'COVER_2_MAN') return -1;
+            if (b.coverage === 'COVER_2_MAN') return 1;
+            // Then sort by proportion descending
+            return b.proportionAll - a.proportionAll;
+        });
+
+        console.log('Loaded histogram data for', histogramData.length, 'coverage types');
+
+        // Create histograms
+        createProportionHistogram();
+        createEPAHistogram();
+
+    } catch (error) {
+        console.error('Error loading histogram data:', error);
+    }
+}
 
 // Function to initialize visualization with data
 function initializePlayVisualization(data) {
@@ -90,10 +173,16 @@ function initializePlayVisualization(data) {
     
     // Set play direction
     document.getElementById('play-direction').textContent = data.play_direction;
-    
+
     // Update game/play info
-    document.querySelector('.info p').innerHTML = 
+    document.querySelector('.info p').innerHTML =
         `<strong>Game ID:</strong> ${data.game_id} | <strong>Play ID:</strong> ${data.play_id} | <strong>Direction:</strong> <span id="play-direction">${data.play_direction}</span>`;
+
+    // Update current coverage type for histogram highlighting
+    if (data.supplementary && data.supplementary.team_coverage_type) {
+        currentCoverageType = data.supplementary.team_coverage_type;
+        updateHistogramHighlights();
+    }
 }
 
 // Load the data - try to load from manifest first, otherwise use default play_data.json
@@ -121,8 +210,9 @@ async function loadInitialPlay() {
     });
 }
 
-// Load initial play
+// Load initial play and histogram data
 loadInitialPlay();
+loadAndProcessHistogramData();
 
 function initializeVisualization() {
     const width = 900;
@@ -878,81 +968,10 @@ function drawCoverageAnnotation() {
     // Always update coverage text display (stays visible throughout)
     const coverageDisplay = d3.select('#coverage-annotation');
     coverageDisplay.text(`Coverage: ${coverageType}`);
-    
-    // Only draw arrows on frame 1
+
+    // Clear any existing coverage arrows
     const coverageGroup = svg.select('.coverage-arrows');
-    if (currentFrame === 1) {
-        coverageGroup.selectAll('*').remove();
-        
-        // Get the actual position of the coverage annotation element
-        const coverageElement = document.getElementById('coverage-annotation');
-        const svgElement = document.getElementById('visualization');
-        
-        if (coverageElement && svgElement) {
-            const coverageRect = coverageElement.getBoundingClientRect();
-            const svgRect = svgElement.getBoundingClientRect();
-            
-            // Calculate the center X and bottom Y of the coverage annotation
-            // relative to the SVG
-            const annotationX = (coverageRect.left + coverageRect.width / 2) - svgRect.left;
-            const annotationY = (coverageRect.bottom) - svgRect.top;
-            
-            // Draw arrows to each defensive player only
-            Object.entries(playData.players).forEach(([nflId, player]) => {
-                // Only show arrows for defensive players
-                if (player.side !== 'Defense') return;
-                
-                const frame1 = player.frames.find(f => f.frame_id === 1);
-                if (!frame1) return;
-                
-                const playerX = xScale(frame1.x);
-                const playerY = yScale(frame1.y);
-                
-                // Calculate arrow path
-                const dx = playerX - annotationX;
-                const dy = playerY - annotationY;
-                const distance = Math.sqrt(dx * dx + dy * dy);
-                
-                // Shorten arrow to stop before player circle (assuming player radius ~8px)
-                const arrowLength = distance - 10;
-                const endX = annotationX + (dx / distance) * arrowLength;
-                const endY = annotationY + (dy / distance) * arrowLength;
-                
-                // Draw arrow line in red
-                coverageGroup.append('line')
-                    .attr('x1', annotationX)
-                    .attr('y1', annotationY)
-                    .attr('x2', endX)
-                    .attr('y2', endY)
-                    .attr('stroke', '#FF0000')
-                    .attr('stroke-width', 2)
-                    .attr('opacity', 0.7)
-                    .attr('marker-end', 'url(#arrowhead-red)');
-            });
-        }
-        
-        // Create red arrow marker if it doesn't exist
-        const defs = svg.select('defs');
-        if (defs.empty()) {
-            svg.append('defs');
-        }
-        
-        if (svg.select('defs').select('#arrowhead-red').empty()) {
-            svg.select('defs').append('marker')
-                .attr('id', 'arrowhead-red')
-                .attr('markerWidth', 10)
-                .attr('markerHeight', 10)
-                .attr('refX', 9)
-                .attr('refY', 3)
-                .attr('orient', 'auto')
-                .append('polygon')
-                .attr('points', '0 0, 10 3, 0 6')
-                .attr('fill', '#FF0000');
-        }
-    } else {
-        // Clear arrows after frame 1
-        coverageGroup.selectAll('*').remove();
-    }
+    coverageGroup.selectAll('*').remove();
 }
 
 function updateVisualization() {
@@ -1252,8 +1271,46 @@ function updateVisualization() {
                 .attr('fill', '#333')
                 .text(player.name.split(' ')[1] || player.name); // Last name only
         }
+
+        // Draw mini football next to QB before throw
+        if (player.position === 'QB' && currentFrame < playData.throw_frame) {
+            // Position between QB and goal line based on play direction
+            const footballOffsetX = playData.play_direction === 'right' ? 8 : -8;
+            const footballGroup = playersGroup.append('g')
+                .attr('transform', `translate(${x + footballOffsetX}, ${y - 8}) rotate(90)`);
+
+            // Draw football shape (oval) - will be rotated to point horizontally
+            footballGroup.append('ellipse')
+                .attr('cx', 0)
+                .attr('cy', 0)
+                .attr('rx', 3.5)
+                .attr('ry', 6)
+                .attr('fill', '#8B4513')
+                .attr('stroke', '#654321')
+                .attr('stroke-width', 1);
+
+            // Draw laces (vertical)
+            footballGroup.append('line')
+                .attr('x1', 0)
+                .attr('y1', -3)
+                .attr('x2', 0)
+                .attr('y2', 3)
+                .attr('stroke', 'white')
+                .attr('stroke-width', 0.8);
+
+            // Horizontal lace marks
+            for (let i = -1.5; i <= 1.5; i += 1.5) {
+                footballGroup.append('line')
+                    .attr('x1', -1.5)
+                    .attr('y1', i)
+                    .attr('x2', 1.5)
+                    .attr('y2', i)
+                    .attr('stroke', 'white')
+                    .attr('stroke-width', 0.5);
+            }
+        }
     });
-    
+
     // Draw output players that are NOT in input data (only in output)
     // Players in both input and output are already handled above and continue moving
     if (showOutputPlayers && playData.output_players && currentFrame > playData.throw_frame) {
@@ -1359,6 +1416,306 @@ function resetAnimation() {
     document.getElementById('play-pause-btn').textContent = 'Play';
     updateFrameDisplay();
     updateVisualization();
+}
+
+// Create proportion histogram
+function createProportionHistogram() {
+    if (!histogramData) return;
+
+    const margin = {top: 20, right: 20, bottom: 100, left: 60};
+    const container = document.getElementById('proportion-histogram');
+    const width = container.clientWidth - margin.left - margin.right;
+    const height = 400 - margin.top - margin.bottom;
+
+    // Clear previous
+    d3.select('#proportion-histogram').selectAll('*').remove();
+
+    const svg = d3.select('#proportion-histogram')
+        .append('svg')
+        .attr('width', width + margin.left + margin.right)
+        .attr('height', height + margin.top + margin.bottom)
+        .append('g')
+        .attr('transform', `translate(${margin.left},${margin.top})`);
+
+    // X scale - coverage types
+    const x0 = d3.scaleBand()
+        .domain(histogramData.map(d => d.coverage))
+        .range([0, width])
+        .padding(0.2);
+
+    // X1 scale - grouped bars
+    const x1 = d3.scaleBand()
+        .domain(['all', 'redzone'])
+        .range([0, x0.bandwidth()])
+        .padding(0.05);
+
+    // Y scale
+    const maxProportion = d3.max(histogramData, d => Math.max(d.proportionAll, d.proportionRedZone));
+    const y = d3.scaleLinear()
+        .domain([0, maxProportion * 1.1])
+        .range([height, 0]);
+
+    // Color scale
+    const color = d3.scaleOrdinal()
+        .domain(['all', 'redzone'])
+        .range(['#4CAF50', '#FF6B6B']);
+
+    // Add X axis
+    svg.append('g')
+        .attr('transform', `translate(0,${height})`)
+        .call(d3.axisBottom(x0))
+        .selectAll('text')
+        .attr('transform', 'rotate(-45)')
+        .style('text-anchor', 'end')
+        .style('font-size', '11px');
+
+    // Add Y axis
+    svg.append('g')
+        .call(d3.axisLeft(y).ticks(5).tickFormat(d => d.toFixed(1) + '%'));
+
+    // Y axis label
+    svg.append('text')
+        .attr('transform', 'rotate(-90)')
+        .attr('y', 0 - margin.left)
+        .attr('x', 0 - (height / 2))
+        .attr('dy', '1em')
+        .style('text-anchor', 'middle')
+        .style('font-size', '12px')
+        .style('font-weight', 'bold')
+        .text('Proportion of Plays (%)');
+
+    // X axis label
+    svg.append('text')
+        .attr('x', width / 2)
+        .attr('y', height + margin.bottom - 8)
+        .style('text-anchor', 'middle')
+        .style('font-size', '12px')
+        .style('font-weight', 'bold')
+        .text('Defensive Scheme');
+
+    // Add grouped bars
+    const groups = svg.selectAll('.coverage-group')
+        .data(histogramData)
+        .enter()
+        .append('g')
+        .attr('class', 'coverage-group')
+        .attr('transform', d => `translate(${x0(d.coverage)},0)`);
+
+    // All plays bars
+    groups.append('rect')
+        .attr('class', d => `bar-all bar-${d.coverage.replace(/\s+/g, '-')}`)
+        .attr('x', x1('all'))
+        .attr('y', d => y(d.proportionAll))
+        .attr('width', x1.bandwidth())
+        .attr('height', d => height - y(d.proportionAll))
+        .attr('fill', color('all'))
+        .attr('opacity', 0.8);
+
+    // Red zone bars
+    groups.append('rect')
+        .attr('class', d => `bar-redzone bar-${d.coverage.replace(/\s+/g, '-')}`)
+        .attr('x', x1('redzone'))
+        .attr('y', d => y(d.proportionRedZone))
+        .attr('width', x1.bandwidth())
+        .attr('height', d => height - y(d.proportionRedZone))
+        .attr('fill', color('redzone'))
+        .attr('opacity', 0.8);
+
+    // Add legend
+    const legend = svg.append('g')
+        .attr('transform', `translate(${width - 120}, 0)`);
+
+    legend.append('rect')
+        .attr('x', 0)
+        .attr('y', 0)
+        .attr('width', 15)
+        .attr('height', 15)
+        .attr('fill', color('all'));
+
+    legend.append('text')
+        .attr('x', 20)
+        .attr('y', 12)
+        .text('All Plays')
+        .style('font-size', '12px');
+
+    legend.append('rect')
+        .attr('x', 0)
+        .attr('y', 20)
+        .attr('width', 15)
+        .attr('height', 15)
+        .attr('fill', color('redzone'));
+
+    legend.append('text')
+        .attr('x', 20)
+        .attr('y', 32)
+        .text('Red Zone')
+        .style('font-size', '12px');
+}
+
+// Create EPA histogram
+function createEPAHistogram() {
+    if (!histogramData) return;
+
+    const margin = {top: 20, right: 20, bottom: 100, left: 60};
+    const container = document.getElementById('epa-histogram');
+    const width = container.clientWidth - margin.left - margin.right;
+    const height = 400 - margin.top - margin.bottom;
+
+    // Clear previous
+    d3.select('#epa-histogram').selectAll('*').remove();
+
+    const svg = d3.select('#epa-histogram')
+        .append('svg')
+        .attr('width', width + margin.left + margin.right)
+        .attr('height', height + margin.top + margin.bottom)
+        .append('g')
+        .attr('transform', `translate(${margin.left},${margin.top})`);
+
+    // X scale - coverage types
+    const x0 = d3.scaleBand()
+        .domain(histogramData.map(d => d.coverage))
+        .range([0, width])
+        .padding(0.2);
+
+    // X1 scale - grouped bars
+    const x1 = d3.scaleBand()
+        .domain(['all', 'redzone'])
+        .range([0, x0.bandwidth()])
+        .padding(0.05);
+
+    // Y scale - EPA can be negative
+    const minEPA = d3.min(histogramData, d => Math.min(d.epaAll, d.epaRedZone));
+    const maxEPA = d3.max(histogramData, d => Math.max(d.epaAll, d.epaRedZone));
+    const yExtent = Math.max(Math.abs(minEPA), Math.abs(maxEPA));
+    const y = d3.scaleLinear()
+        .domain([-yExtent * 1.1, yExtent * 1.1])
+        .range([height, 0]);
+
+    // Color scale
+    const color = d3.scaleOrdinal()
+        .domain(['all', 'redzone'])
+        .range(['#2196F3', '#FFA500']);
+
+    // Add X axis
+    svg.append('g')
+        .attr('transform', `translate(0,${height})`)
+        .call(d3.axisBottom(x0))
+        .selectAll('text')
+        .attr('transform', 'rotate(-45)')
+        .style('text-anchor', 'end')
+        .style('font-size', '11px');
+
+    // Add Y axis
+    svg.append('g')
+        .call(d3.axisLeft(y).ticks(5).tickFormat(d => d.toFixed(2)));
+
+    // Add zero line
+    svg.append('line')
+        .attr('x1', 0)
+        .attr('x2', width)
+        .attr('y1', y(0))
+        .attr('y2', y(0))
+        .attr('stroke', '#333')
+        .attr('stroke-width', 1)
+        .attr('stroke-dasharray', '5,5')
+        .attr('opacity', 0.5);
+
+    // Y axis label
+    svg.append('text')
+        .attr('transform', 'rotate(-90)')
+        .attr('y', 0 - margin.left)
+        .attr('x', 0 - (height / 2))
+        .attr('dy', '1em')
+        .style('text-anchor', 'middle')
+        .style('font-size', '12px')
+        .style('font-weight', 'bold')
+        .text('Average EPA');
+
+    // X axis label
+    svg.append('text')
+        .attr('x', width / 2)
+        .attr('y', height + margin.bottom - 8)
+        .style('text-anchor', 'middle')
+        .style('font-size', '12px')
+        .style('font-weight', 'bold')
+        .text('Defensive Scheme');
+
+    // Add grouped bars
+    const groups = svg.selectAll('.coverage-group')
+        .data(histogramData)
+        .enter()
+        .append('g')
+        .attr('class', 'coverage-group')
+        .attr('transform', d => `translate(${x0(d.coverage)},0)`);
+
+    // All plays bars
+    groups.append('rect')
+        .attr('class', d => `bar-all bar-${d.coverage.replace(/\s+/g, '-')}`)
+        .attr('x', x1('all'))
+        .attr('y', d => d.epaAll >= 0 ? y(d.epaAll) : y(0))
+        .attr('width', x1.bandwidth())
+        .attr('height', d => Math.abs(y(d.epaAll) - y(0)))
+        .attr('fill', color('all'))
+        .attr('opacity', 0.8);
+
+    // Red zone bars
+    groups.append('rect')
+        .attr('class', d => `bar-redzone bar-${d.coverage.replace(/\s+/g, '-')}`)
+        .attr('x', x1('redzone'))
+        .attr('y', d => d.epaRedZone >= 0 ? y(d.epaRedZone) : y(0))
+        .attr('width', x1.bandwidth())
+        .attr('height', d => Math.abs(y(d.epaRedZone) - y(0)))
+        .attr('fill', color('redzone'))
+        .attr('opacity', 0.8);
+
+    // Add legend - position in top right
+    const legend = svg.append('g')
+        .attr('transform', `translate(${width - 120}, 0)`);
+
+    legend.append('rect')
+        .attr('x', 0)
+        .attr('y', 0)
+        .attr('width', 15)
+        .attr('height', 15)
+        .attr('fill', color('all'));
+
+    legend.append('text')
+        .attr('x', 20)
+        .attr('y', 12)
+        .text('All Plays')
+        .style('font-size', '12px');
+
+    legend.append('rect')
+        .attr('x', 0)
+        .attr('y', 20)
+        .attr('width', 15)
+        .attr('height', 15)
+        .attr('fill', color('redzone'));
+
+    legend.append('text')
+        .attr('x', 20)
+        .attr('y', 32)
+        .text('Red Zone')
+        .style('font-size', '12px');
+}
+
+// Update histogram highlights based on current coverage type
+function updateHistogramHighlights() {
+    if (!currentCoverageType) return;
+
+    const safeClass = currentCoverageType.replace(/\s+/g, '-');
+
+    // Reset all bars
+    d3.selectAll('#proportion-histogram rect, #epa-histogram rect')
+        .attr('opacity', 0.8)
+        .attr('stroke', 'none')
+        .attr('stroke-width', 0);
+
+    // Highlight bars for current coverage
+    d3.selectAll(`.bar-${safeClass}`)
+        .attr('opacity', 1)
+        .attr('stroke', '#000')
+        .attr('stroke-width', 3);
 }
 
 // Event listeners
